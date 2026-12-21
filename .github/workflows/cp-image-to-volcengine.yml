@@ -45,8 +45,8 @@ jobs:
         with:
           project: ${{ inputs.project }}
           tag: ${{ inputs.tag }}
-          access-key: ${{ secrets.VOLCENGINE_CR_ACCESS_KEY }}
-          secret-key: ${{ secrets.VOLCENGINE_CR_SECRET_KEY }}
+          username: ${{ secrets.VOLCENGINE_CR_USERNAME }}
+          password: ${{ secrets.VOLCENGINE_CR_PASSWORD }}
       - name: Report cleanup failure
         if: steps.prune.outcome == 'failure'
         run: echo "::warning::Volcengine tag cleanup failed; attempting the copy anyway."
