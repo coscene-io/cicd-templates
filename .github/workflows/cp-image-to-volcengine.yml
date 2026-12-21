@@ -29,11 +29,27 @@ env:
 jobs:
   cp-image-use-gh:
     runs-on: ${{ inputs.runner }}
+    concurrency:
+      group: volcengine-copy-${{ inputs.project }}
+      # Serialize cleanup and copy without replacing earlier pending releases.
+      queue: max
     # Both registries sit in China and a cos-m guest reaches them over its CN
     # egress line, which uploads at ~2.4 MB/s; a large image takes minutes.
     timeout-minutes: ${{ inputs.timeout-minutes }}
     continue-on-error: true
     steps:
+      - name: Make room for the incoming tag
+        id: prune
+        continue-on-error: true
+        uses: coscene-io/cicd-templates/.github/actions/prune-volcengine-rc@main
+        with:
+          project: ${{ inputs.project }}
+          tag: ${{ inputs.tag }}
+          access-key: ${{ secrets.VOLCENGINE_CR_ACCESS_KEY }}
+          secret-key: ${{ secrets.VOLCENGINE_CR_SECRET_KEY }}
+      - name: Report cleanup failure
+        if: steps.prune.outcome == 'failure'
+        run: echo "::warning::Volcengine tag cleanup failed; attempting the copy anyway."
       # Image bytes ride the lane the guest exports as CI_IMAGE_PROXY (osfiles
       # hosts/_cos-ci/ci-guest.nix), and skopeo reads the proxy env, so this
       # step points it there. Elsewhere the variable is empty and the copy
