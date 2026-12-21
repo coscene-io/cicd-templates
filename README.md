@@ -19,6 +19,23 @@ large images (default `15`). For example, GPU image callers can set it to `45`.
 It is forwarded to `cp-image-to-volcengine.yml` as `timeout-minutes`; direct
 callers of that workflow retain the same 15-minute default.
 
+### Volcengine RC tag cleanup
+
+Before copying a **new** tag to `coscene-cn-shanghai.cr.volces.com/coscene/<project>`,
+`cp-image-to-volcengine.yml` counts all destination tags. At 100 or more it
+deletes up to 20 image tags matching `*-rc*`, oldest CR `PushTime` first.
+It never fills a short batch with releases or deletes by digest. Re-pushing
+an existing tag skips cleanup. Copies queue per project within the caller repo.
+
+To enable cleanup, pass `VOLCENGINE_CR_ACCESS_KEY` and `VOLCENGINE_CR_SECRET_KEY`
+through `secrets: inherit` from a trusted caller. Use a dedicated Volcengine
+identity restricted to listing and deleting tags in the intended Shanghai CR
+repository. The existing Docker login credentials are only used for copying.
+Without both API secrets, or if cleanup fails, the job warns and still attempts
+the copy. At capacity the copy can fail if no eligible RC tags are available.
+
+### pnpm packaging
+
 `image-push-pnpm.yml` accepts an optional `package` script name (default empty).
 When set, it runs after `build` and before image packaging, in a separate step
 with `PNPM_CONFIG__AUTH` for private dependency metadata. The ordinary build step

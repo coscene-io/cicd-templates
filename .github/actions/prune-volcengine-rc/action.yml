@@ -1,0 +1,41 @@
+name: Prune Volcengine RC tags
+description: Free tag slots in the Shanghai registry before copying a new image
+inputs:
+  project:
+    description: Destination repository under coscene
+    required: true
+  tag:
+    description: Incoming image tag
+    required: true
+  access-key:
+    description: Volcengine CR API access key
+    required: false
+  secret-key:
+    description: Volcengine CR API secret key
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Check CR API credentials
+      if: inputs.access-key == '' || inputs.secret-key == ''
+      shell: bash
+      run: echo "::warning::Missing VOLCENGINE_CR_ACCESS_KEY or VOLCENGINE_CR_SECRET_KEY; skipping RC cleanup."
+    - uses: actions/setup-python@v5
+      if: inputs.access-key != '' && inputs.secret-key != ''
+      with:
+        python-version: '3.11'
+    - name: Install CR client
+      if: inputs.access-key != '' && inputs.secret-key != ''
+      shell: bash
+      run: |
+        python -m venv "$RUNNER_TEMP/cr-client"
+        "$RUNNER_TEMP/cr-client/bin/python" -m pip install -r "$GITHUB_ACTION_PATH/requirements.txt"
+    - name: Prune oldest RC tags
+      if: inputs.access-key != '' && inputs.secret-key != ''
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        TAG: ${{ inputs.tag }}
+        VOLCENGINE_CR_ACCESS_KEY: ${{ inputs.access-key }}
+        VOLCENGINE_CR_SECRET_KEY: ${{ inputs.secret-key }}
+      run: '"$RUNNER_TEMP/cr-client/bin/python" -I "$GITHUB_ACTION_PATH/prune.py"'
