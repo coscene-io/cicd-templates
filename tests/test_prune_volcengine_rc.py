@@ -1,10 +1,13 @@
-"""Use the real CR request/response models without contacting the registry."""
+"""Exercise the registry workflow with an in-memory HTTP transport."""
 from importlib.util import module_from_spec, spec_from_file_location
+from io import BytesIO
+import json
+import os
 from pathlib import Path
 import unittest
-from unittest.mock import Mock
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
-import volcenginesdkcr as cr
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1] / ".github"
@@ -13,103 +16,133 @@ spec = spec_from_file_location("prune", ACTION / "prune.py")
 cleanup = module_from_spec(spec)
 spec.loader.exec_module(cleanup)
 
-TARGET = dict(registry="coscene", namespace="coscene", repository="honeybee")
+REPO = "coscene/honeybee"
+BASE = f"/v2/{REPO}"
+INCOMING = "2026-12-21-v26.50.4"
 
 
-def releases(count):
-    return [cr.ItemForListTagsOutput(name=f"v26.49.{i}", type="Image",
-                                     push_time="2025-01-01T00:00:00Z") for i in range(count)]
+def rc(i):
+    return f"2026-12-01-v26.49.1-rc{i}"
 
 
-def rcs(count):
-    return [cr.ItemForListTagsOutput(name=f"v26.50.4-rc{i}", type="Image",
-                                     push_time=f"2026-12-01T00:00:{i:02}Z")
-            for i in range(count, 0, -1)]
-
-
-def page(items, total=None):
-    return cr.ListTagsResponse(**TARGET, items=items,
-                               total_count=len(items) if total is None else total)
+def response(data, status=200, link=None):
+    result = BytesIO(json.dumps(data).encode())
+    result.status = status
+    result.getheader = lambda key: link if key == "Link" else None
+    return result
 
 
 class CleanupTests(unittest.TestCase):
     def setUp(self):
-        self.client = Mock(spec=cr.CRApi)
-        self.client.delete_tags.return_value = cr.DeleteTagsResponse(failures=[])
+        self.tags = {f"2026-11-01-v26.48.{i}" for i in range(75)}
+        self.tags.update(rc(i) for i in range(1, 26))
+        self.deleted = []
+        self.scopes = []
+        self.status = 202
+        self.chart = None
+        self.keep = False
+        self.enterContext(patch.dict(os.environ, VOLCENGINE_CR_USERNAME="user",
+                                     VOLCENGINE_CR_PASSWORD="test"))
+        self.http = self.enterContext(patch.object(cleanup, "HTTPSConnection"))
+        self.conn = self.http.return_value
+        self.conn.getresponse.side_effect = self.handle
 
-    def run_cleanup(self, *pages, tag="v26.50.4"):
-        self.client.list_tags.side_effect = pages
-        cleanup.prune(self.client, "honeybee", tag)
+    def handle(self):
+        args, kwargs = self.conn.request.call_args
+        method, url = args
+        path = urlsplit(url).path
+        params = parse_qs(urlsplit(url).query)
+        auth = kwargs["headers"]["Authorization"]
+        if path == "/service/token":
+            self.assertEqual(method, "GET")
+            self.assertTrue(auth.startswith("Basic "))
+            scope = params["scope"][0]
+            self.scopes.append(scope)
+            return response({"token": scope})
+        if method == "DELETE":
+            self.assertEqual(auth, f"Bearer repository:{REPO}:pull,delete")
+            name = path.removeprefix(BASE + "/manifests/")
+            self.assertIn(name, self.tags)
+            self.deleted.append(name)
+            if self.status == 202 and not self.keep:
+                self.tags.remove(name)
+            return response({}, self.status)
+        self.assertEqual(auth, f"Bearer repository:{REPO}:pull")
+        if path == BASE + "/tags/list":
+            last = params.get("last", [""])[0]
+            names = sorted(t for t in self.tags if t > last)
+            link = '<https://other.invalid>; rel="next"' if len(names) > 50 else None
+            return response({"name": REPO, "tags": names[:50]}, link=link)
+        self.assertTrue(path.startswith(BASE + "/manifests/"))
+        media = "application/vnd.oci.image.config.v1+json"
+        if path.split("/")[-1] == self.chart:
+            media = "application/vnd.cncf.helm.config.v1+json"
+        return response({"config": {"mediaType": media, "digest": "sha256:shared"}})
 
-    def test_no_deletion_below_limit_on_overwrite_or_without_rc(self):
-        self.run_cleanup(page(releases(74) + rcs(25)))
-        self.run_cleanup(page(releases(75) + rcs(25)), tag="v26.50.4-rc1")
-        self.run_cleanup(page(releases(100)))
-        self.client.delete_tags.assert_not_called()
+    def test_full_repository_removes_twenty_and_never_deletes_digest(self):
+        cleanup.prune("honeybee", INCOMING)
+        self.assertEqual(self.deleted, [rc(i) for i in range(1, 21)])
+        self.assertEqual(len(self.tags), 80)
+        self.assertTrue(all(call.args[0] == cleanup.HOST for call in self.http.call_args_list))
 
-    def test_full_repository_deletes_twenty_by_push_time_and_reads_back(self):
-        kept = releases(75)
-        tags = rcs(25)
-        self.run_cleanup(page(kept + tags), page(kept + tags[:5]))
-        self.client.delete_tags.assert_called_once()
-        request = self.client.delete_tags.call_args.args[0]
-        self.assertEqual(request.to_dict(), dict(**TARGET, names=[
-            f"v26.50.4-rc{i}" for i in range(1, 21)
-        ]))
-        self.assertEqual(self.client.list_tags.call_count, 2)
+    def test_overwrite_and_below_limit_never_request_delete_scope(self):
+        cleanup.prune("honeybee", rc(1))
+        self.tags.remove(rc(1))
+        cleanup.prune("honeybee", INCOMING)
+        self.assertEqual(self.scopes, [f"repository:{REPO}:pull"] * 2)
+        self.assertFalse(self.deleted)
 
-    def test_pagination_and_short_batch_never_fall_back_to_releases_or_charts(self):
-        chart = cr.ItemForListTagsOutput(name="chart-rc1", type="Chart")
-        kept = releases(98) + [chart]
-        tags = rcs(2)
-        self.run_cleanup(page(kept + tags[:1], 101), page(tags[1:], 101), page(kept))
-        self.assertEqual([call.args[0].page_number for call in self.client.list_tags.call_args_list],
-                         [1, 2, 1])
-        self.assertEqual(self.client.delete_tags.call_args.args[0].names,
-                         ["v26.50.4-rc1", "v26.50.4-rc2"])
+    def test_short_batch_protects_charts_releases_and_undated_tags(self):
+        self.chart = rc(3)
+        self.tags = {f"v26.48.{i}" for i in range(100)} | {rc(1), rc(2), rc(3), "v1-rc1"}
+        cleanup.prune("honeybee", INCOMING)
+        self.assertEqual(self.deleted, [rc(1), rc(2)])
 
-    def test_abort_on_unreliable_listing(self):
-        items = releases(99) + rcs(1)
-        wrong = page(items)
-        wrong.repository = "other"
+    def test_sort_date_before_version_then_numeric_rc(self):
+        first = "2026-01-01-v26.50.1-rc1"
+        second = "2026-12-01-v26.9.1-rc1"
+        self.assertEqual(cleanup.dated_rcs([rc(10), rc(2), second, first, "latest"]),
+                         [first, second, rc(2), rc(10)])
+
+    def test_denial_or_unsupported_deletion_stops_immediately(self):
+        for self.status in (400, 401, 403, 405):
+            self.deleted.clear()
+            with self.assertRaisesRegex(RuntimeError, f"HTTP {self.status}"):
+                cleanup.prune("honeybee", INCOMING)
+            self.assertEqual(self.deleted, [rc(1)])
+
+    def test_readback_detects_incomplete_deletion(self):
+        self.keep = True
+        with self.assertRaisesRegex(RuntimeError, "Unexpected tag set"):
+            cleanup.prune("honeybee", INCOMING)
+
+    def test_rejects_unreliable_listing(self):
+        self.conn.getresponse.side_effect = None
+        for repo, tags in (("other", [rc(1)]), (REPO, [rc(1)] * 2), (REPO, ["../tag"])):
+            self.conn.getresponse.return_value = response({"name": repo, "tags": tags})
+            with self.assertRaises(ValueError):
+                cleanup.list_tags(REPO, f"Bearer repository:{REPO}:pull")
+
+    def test_invalid_destination_or_missing_credentials(self):
         with self.assertRaises(ValueError):
-            self.run_cleanup(wrong)
-        with self.assertRaises(ValueError):
-            self.run_cleanup(page(items, 101), page(items[:1], 101))
-        with self.assertRaises(ValueError):
-            self.run_cleanup(page(items, 101), page([], 101))
-        items[-1].push_time = "unknown"
-        with self.assertRaises(ValueError):
-            self.run_cleanup(page(items))
-        self.client.delete_tags.assert_not_called()
+            cleanup.prune("../other", INCOMING)
+        with patch.dict(os.environ, VOLCENGINE_CR_PASSWORD=""):
+            with self.assertRaises(ValueError):
+                cleanup.prune("honeybee", INCOMING)
+        self.http.assert_not_called()
 
-    def test_incomplete_delete_is_reported_without_deleting_another_batch(self):
-        full = page(releases(99) + rcs(1))
-        with self.assertRaises(RuntimeError):
-            self.run_cleanup(full, full)
-        self.client.delete_tags.assert_called_once()
-
-    def test_api_failure_is_not_treated_as_success(self):
-        failure = cr.FailureForDeleteTagsOutput(name="v26.50.4-rc1", reason="denied")
-        self.client.delete_tags.return_value = cr.DeleteTagsResponse(failures=[failure])
-        with self.assertRaises(RuntimeError):
-            self.run_cleanup(page(releases(99) + rcs(1)), page(releases(99)))
-
-    def test_missing_credentials_skip_install_and_prune(self):
-        action = yaml.safe_load((ACTION / "action.yml").read_text())
-        warning, *steps = action["runs"]["steps"]
-        self.assertIn("::warning::", warning["run"])
-        self.assertEqual(warning["if"], "inputs.access-key == '' || inputs.secret-key == ''")
-        for step in steps:
-            self.assertEqual(step["if"], "inputs.access-key != '' && inputs.secret-key != ''")
-
-    def test_workflow_prunes_before_copy_and_queues_per_project(self):
+    def test_workflow_reuses_copy_credentials(self):
         workflow = yaml.safe_load((ROOT / "workflows/cp-image-to-volcengine.yml").read_text())
         job = workflow["jobs"]["cp-image-use-gh"]
         self.assertEqual(job["concurrency"]["queue"], "max")
         self.assertIn("inputs.project", job["concurrency"]["group"])
-        steps = [step for step in job["steps"] if "uses" in step]
-        self.assertTrue(steps[0]["uses"].endswith("/prune-volcengine-rc@main"))
-        self.assertEqual(steps[0]["with"]["project"], "${{ inputs.project }}")
-        self.assertEqual(steps[0]["with"]["tag"], "${{ inputs.tag }}")
-        self.assertIn("skopeo-copy-action", steps[1]["uses"])
+        prune, copy = [step for step in job["steps"] if "uses" in step]
+        self.assertTrue(prune["uses"].endswith("/prune-volcengine-rc@main"))
+        self.assertIn("skopeo-copy-action", copy["uses"])
+        inputs = prune["with"]
+        self.assertEqual(inputs["username"] + ":" + inputs["password"], copy["with"]["dst-creds"])
+        action = yaml.safe_load((ACTION / "action.yml").read_text())
+        self.assertEqual(set(inputs), set(action["inputs"]))
+        env = action["runs"]["steps"][-1]["env"]
+        for key in ("username", "password"):
+            self.assertEqual(env[f"VOLCENGINE_CR_{key.upper()}"], "${{ inputs." + key + " }}")

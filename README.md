@@ -23,16 +23,17 @@ callers of that workflow retain the same 15-minute default.
 
 Before copying a **new** tag to `coscene-cn-shanghai.cr.volces.com/coscene/<project>`,
 `cp-image-to-volcengine.yml` counts all destination tags. At 100 or more it
-deletes up to 20 image tags matching `*-rc*`, oldest CR `PushTime` first.
-It never fills a short batch with releases or deletes by digest. Re-pushing
-an existing tag skips cleanup. Copies queue per project within the caller repo.
+deletes up to 20 dated RC image tags, e.g. `2026-03-02-v26.10.0-rc2`.
+Registry v2 does not expose push time: the sort key is the date in the tag,
+then numeric version and RC number. Undated tags, releases, charts and
+unrecognized manifests are retained. Re-pushing an existing tag skips cleanup.
+Copies queue per project within the caller repo.
 
-To enable cleanup, pass `VOLCENGINE_CR_ACCESS_KEY` and `VOLCENGINE_CR_SECRET_KEY`
-through `secrets: inherit` from a trusted caller. Use a dedicated Volcengine
-identity restricted to listing and deleting tags in the intended Shanghai CR
-repository. The existing Docker login credentials are only used for copying.
-Without both API secrets, or if cleanup fails, the job warns and still attempts
-the copy. At capacity the copy can fail if no eligible RC tags are available.
+Cleanup reuses the copy job's `VOLCENGINE_CR_USERNAME` and
+`VOLCENGINE_CR_PASSWORD`. No cloud API keys are needed. The registry must
+support OCI deletion **by tag** and grant delete access to the account.
+On denial or unsupported deletion, cleanup stops without a digest fallback.
+The workflow warns and still attempts the copy, which can fail at capacity.
 
 ### pnpm packaging
 

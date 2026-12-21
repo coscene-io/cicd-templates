@@ -25,5 +25,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install PyYAML==6.0.3 -r .github/actions/prune-volcengine-rc/requirements.txt
+      - run: python -m pip install PyYAML==6.0.3
       - run: python -m unittest discover -s tests -v
