@@ -7,7 +7,7 @@ on:
         description: "Runner label to run on"
         required: false
         type: string
-        default: cos-m
+        default: cos-cn
       timeout-minutes:
         description: Maximum time for the registry copy job
         required: false
